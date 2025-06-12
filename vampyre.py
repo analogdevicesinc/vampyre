@@ -4514,7 +4514,6 @@ def checkMultFactors( rhs ):
                 more.append(new_part)
         elif rhs.e2.type == "NAME" and rhs.e1.type in ["+", "-"]:
             # (a + b + ... + z) * c => a*c + b*c + ... + z*c
-            print("hi there")
             more = []
             parts = splitAdditiveTerms([rhs.e1])
             for part in parts:
@@ -4573,7 +4572,7 @@ def checkMultFactors( rhs ):
                 countMultFactors("MULT_I", factors, "")
             elif "MULT_Q" in factors:
                 error("Current contribution uses MULT_Q instead of MULT_I")
-            elif "mult_i" in factors:
+            elif "mult_q" in factors:
                 error("Current contribution uses mult_q instead of mult_i")
             elif "MULT_I" in gParameters:
                 error("Current contribution missing MULT_I")
