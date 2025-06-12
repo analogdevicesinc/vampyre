@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 """ VAMPyRE
     Verilog-A Model Pythonic Rule Enforcer
-    version 1.9.6, 11-June-2025
+    version 1.9.6, 12-June-2025
 
     intended for checking for issues like:
      1) hidden state (variables used before assigned)
@@ -3419,7 +3419,8 @@ def resetMacros():
 # clear all module-scope items for new module
 def initializeModule():
     global gParameters, gVariables, gHiddenState, gPortnames, gPortlist, gNodenames, gBranches, \
-           gMultScaled, gUsesDDT, gContribs, gBlocknames, gBinningPatterns, gBinningFactors, gNoiseTypes
+           gMultScaled, gUsesDDT, gContribs, gBlocknames, gHasAnalogBlock, gAnalogBlock, \
+           gBinningPatterns, gBinningFactors, gNoiseTypes
     gParameters      = {}
     gVariables       = {}
     gHiddenState     = {}
