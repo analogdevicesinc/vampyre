@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 """ VAMPyRE
     Verilog-A Model Pythonic Rule Enforcer
-    version 1.9.5, 6-Mar-2025
+    version 1.9.6, 11-June-2025
 
     intended for checking for issues like:
      1) hidden state (variables used before assigned)
@@ -52,7 +52,7 @@ from copy import deepcopy
 ################################################################################
 # global variables
 
-gVersionNumber = "1.9.5"
+gVersionNumber = "1.9.6"
 gModuleName    = ""
 gNatures       = {}
 gDisciplines   = {}
@@ -75,7 +75,8 @@ gLoopTypes     = []
 gConditions    = []  # if-conditions in play
 gCondBiasDep   = []  # whether conditions are bias-dependent:
                      # 0 (no), 1 (from if cond), 2 (yes), 3 (deriv error), 4 (ddx)
-gAnalogBlock   = []  # analog or analog initial
+gHasAnalogBlock = False
+gAnalogBlock    = []  # analog or analog initial
 gMissingConstantsFile = ""
 gStatementInCurrentBlock = False
 gLastDisplayTask  = []
@@ -247,6 +248,7 @@ class Parameter:
         self.inst = False        # instance parameter (or both)
         self.model = False       # model parameter (or both)
         self.scale = ""          # linear or quadratic
+        self.binning = False     # True if has binning adjustments
         self.used = 0            # number of times used
         self.is_alias = False    # True for aliasparam (should not be used)
 
@@ -1285,11 +1287,17 @@ class Parser:
                         if check_arg:
                             arg = args[0]
                             zeros = getParamZeros(arg, True)
+                            if self.ternary_cond and self.ternary_cond.type in [">", ">="]:
+                                e2 = self.ternary_cond.e2
+                                if e2.type == "NUMBER" and (e2.number > 0 or (self.ternary_cond.type == ">" and e2.number == 0)):
+                                    if arg.asString() == self.ternary_cond.e1.asString():
+                                        zeros = []
                             if zeros:
                                 plist = []
                                 for pname in zeros:
                                     if pname in plist:
                                         if allow_zero:
+                                            # sqrt(PAR*PAR) is OK even if PAR<0
                                             plist.remove(pname)
                                     else:
                                         plist.append(pname)
@@ -1721,6 +1729,7 @@ class Parser:
     def parseTernary(self, is_cond, do_warn):
         cond = self.parseLogicalOr(is_cond, do_warn)
         if self.peekOper() == '?':
+            orig_cond = self.ternary_cond
             self.ternary_cond = cond
             self.getOper()
             second = self.parseTernary(is_cond, do_warn)
@@ -1743,7 +1752,7 @@ class Parser:
             expr.e2 = second
             expr.e3 = third
             expr.is_int = second.is_int and third.is_int
-            self.ternary_cond = Expression("NOTHING")
+            self.ternary_cond = orig_cond
         else:
             expr = cond
         return expr
@@ -3422,6 +3431,8 @@ def initializeModule():
     gUsesDDT         = False
     gContribs        = {}
     gBlocknames      = {}
+    gHasAnalogBlock  = False
+    gAnalogBlock     = []
     gBinningPatterns = [[], []]
     gBinningFactors  = {}
     gNoiseTypes      = []
@@ -3466,6 +3477,8 @@ def printModuleSummary():
         print("\nModule: %s" % gModuleName)
     else:  # pragma: no cover
         print("\nNo module declaration found")
+    if gCompactModel and not gHasAnalogBlock:
+        print("\nNo 'analog' block")
     if gVerbose:
         print("\nPorts: %s" % gPortlist)
         if gNodenames:
@@ -3799,157 +3812,162 @@ def parseParamDecl( line, attribs, in_module ):
             parm.range = parser.getBusRange()
             val = parser.token
 
-        if val != ord('='):
-            error("Incomplete %s specification" % parm_or_alias)
-            return parm_list
-
-        parm.defv = parser.getExpression()
-        if in_module:
-            if parm.defv.type == "ARRAY" or len(parm.range) > 0:
-                if parm.defv.type != "ARRAY":
-                    error("Array parameter '%s' needs array of default values" % pname)
-                elif len(parm.range) == 0:
-                    error("Non-array parameter '%s' has array of default values" % pname)
-                else:
-                    nump = parm.range[1] - parm.range[0]
-                    if nump > 0:
-                        nump += 1
+        if val == ord('='):
+            parm.defv = parser.getExpression()
+            if in_module:
+                if parm.defv.type == "ARRAY" or len(parm.range) > 0:
+                    if parm.defv.type != "ARRAY":
+                        error("Array parameter '%s' needs array of default values" % pname)
+                    elif len(parm.range) == 0:
+                        error("Non-array parameter '%s' has array of default values" % pname)
                     else:
-                        nump = 1 - nump
-                    if nump != len(parm.defv.args):
-                        error("Array parameter '%s' has different dimension than array of default values" % pname)
+                        nump = parm.range[1] - parm.range[0]
+                        if nump > 0:
+                            nump += 1
+                        else:
+                            nump = 1 - nump
+                        if nump != len(parm.defv.args):
+                            error("Array parameter '%s' has different dimension than array of default values" % pname)
 
-        if parm_or_alias == "aliasparam":
-            if parm.defv.type == "NAME" and parm.defv.e1 in gParameters:
-                parm.type = gParameters[parm.defv.e1].type
-                gParameters[parm.defv.e1].used += 1
+            if parm_or_alias == "aliasparam":
+                if parm.defv.type == "NAME" and parm.defv.e1 in gParameters:
+                    parm.type = gParameters[parm.defv.e1].type
+                    gParameters[parm.defv.e1].used += 1
+                elif in_module:
+                    error("Default value for aliasparam '%s' must be a parameter" % pname)
+                val = parser.lex()
+                parm.used += 1
+                parm.is_alias = True
+
             elif in_module:
-                error("Default value for aliasparam '%s' must be a parameter" % pname)
-            val = parser.lex()
-            parm.used += 1
-            parm.is_alias = True
-
-        elif in_module:
-            if parm.defv.type == "NAME" and parm.defv.e1 in gParameters:
-                dparm = gParameters[parm.defv.e1]
-                if dparm.units and units and dparm.units != units:
-                    c1 = units.find("^")
-                    p1 = units.find(pname)
-                    c2 = dparm.units.find("^")
-                    p2 = dparm.units.find(dparm.name)
-                    if c1 > 0 and c2 > 0 and p1 > c1 and p2 > c2:
-                        # look for RDDR with units V^(-PRDDR), default RSDR with units V^(-PRSDR)
-                        tmp = units[0:p1] + dparm.name + units[p1+len(dparm.name):]
-                        if tmp == dparm.units:
+                if parm.defv.type == "NAME" and parm.defv.e1 in gParameters:
+                    dparm = gParameters[parm.defv.e1]
+                    if dparm.units and units and dparm.units != units:
+                        c1 = units.find("^")
+                        p1 = units.find(pname)
+                        c2 = dparm.units.find("^")
+                        p2 = dparm.units.find(dparm.name)
+                        if c1 > 0 and c2 > 0 and p1 > c1 and p2 > c2:
+                            # look for RDDR with units V^(-PRDDR), default RSDR with units V^(-PRSDR)
+                            tmp = units[0:p1] + dparm.name + units[p1+len(dparm.name):]
+                            if tmp == dparm.units:
+                                units = dparm.units
+                        elif c2 > 0 and p2 > c2 and pname.find(dparm.name) >= 0 and units.find(dparm.name) >= 0:
+                            # PTWGLR with units m^PTWGLEXPR, PTWGL with units m^PTWGLEXP
                             units = dparm.units
-                    elif c2 > 0 and p2 > c2 and pname.find(dparm.name) >= 0 and units.find(dparm.name) >= 0:
-                        # PTWGLR with units m^PTWGLEXPR, PTWGL with units m^PTWGLEXP
-                        units = dparm.units
-                if (dparm.units or units) and dparm.units != units:
-                    if units:
-                        u1 = "units '" + units + "'"
-                    else:
-                        u1 = "no units"
-                    if dparm.units:
-                        u2 = "units '" + dparm.units + "'"
-                    else:
-                        u2 = "no units"
-                    notice("Parameter '%s' with %s has default '%s' with %s" % (pname, u1, dparm.name, u2))
-            deps = parm.defv.getDependencies(False, False, True)
-            for dep in deps:
-                if dep == pname:
-                    error("Parameter '%s' default value may not depend on itself" % pname)
-                elif dep in gParameters:
-                    gParameters[dep].used += 1
-                    if parm.model and not gParameters[dep].model:
-                        if parm.defv.type == "NAME" and parm.defv.e1 == dep:
-                            error("Default value of model parameter '%s' is an instance parameter '%s'"
-                                  % (pname, dep))
+                    if (dparm.units or units) and dparm.units != units:
+                        if units:
+                            u1 = "units '" + units + "'"
                         else:
-                            error("Default value of model parameter '%s' depends on instance parameter '%s'"
-                                  % (pname, dep))
-                else:
-                    if dep in gVariables:
-                        error("Parameter '%s' default value may not depend on variable '%s'" % (pname, dep))
-                    elif dep in gPortnames:
-                        error("Parameter '%s' default value may not depend on port '%s'" % (pname, dep))
-                    elif dep in gNodenames:
-                        error("Parameter '%s' default value may not depend on node '%s'" % (pname, dep))
-                    elif dep in gBranches:
-                        error("Parameter '%s' default value may not depend on branch '%s'" % (pname, dep))
-                    elif dep == "inf":
-                        error("Infinity (inf) may only be used in ranges; not a valid default value for parameter '%s'"
-                              % pname)
-                    else:
-                        error("Parameter '%s' default value depends on unknown identifier '%s'" % (pname, dep))
-
-        if parm_or_alias != "aliasparam":
-            val = parser.lex()
-            parse_error = False
-            while parser.isIdentifier():
-                string = parser.getString()
-                if ptype == "string":
-                    val = parser.lex()
-                    if val == ord('\''):
-                        val = parser.lex()
-                    if val == ord('{'):
-                        val = parser.lex()
-                        while parser.isString():
-                            val = parser.lex()
-                            if val == ord(','):
-                                val = parser.lex()
-                        if parser.isNumber():
-                            parse_error = True
-                            error("Invalid number in range for string parameter")
-                            break
-                    else:
-                        parse_error = True
-                        error("Invalid %s in range" % formatChar(val))
-                        break
-                    if val == ord('}'):
-                        val = parser.lex()
-                    else:
-                        parse_error = True
-                        error("Invalid %s in range" % formatChar(val))
-                        break
-                elif string == "from":
-                    [val, parm.min, parm.max, parm.value_range] = parser.getParmRange(parm.name, "range")
-                elif string == "exclude":
-                    parser.eatSpace()
-                    val = parser.peekChar()
-                    if val in ['[', '(']:
-                        # exclude range, parsed but ignored
-                        val = parser.getParmRange(parm.name, "exclude")[0]
-                    else:
-                        exclude = parser.getExpression()
-                        if exclude.type == "NUMBER":
-                            parm.exclude.append(exclude.number)
-                        elif exclude.type == "NAME":
-                            if exclude.e1 in gParameters:
-                                gParameters[exclude.e1].used += 1
+                            u1 = "no units"
+                        if dparm.units:
+                            u2 = "units '" + dparm.units + "'"
+                        else:
+                            u2 = "no units"
+                        notice("Parameter '%s' with %s has default '%s' with %s" % (pname, u1, dparm.name, u2))
+                deps = parm.defv.getDependencies(False, False, True)
+                for dep in deps:
+                    if dep == pname:
+                        error("Parameter '%s' default value may not depend on itself" % pname)
+                    elif dep in gParameters:
+                        gParameters[dep].used += 1
+                        if parm.model and not gParameters[dep].model:
+                            if parm.defv.type == "NAME" and parm.defv.e1 == dep:
+                                error("Default value of model parameter '%s' is an instance parameter '%s'"
+                                      % (pname, dep))
                             else:
-                                warning("Parameter range 'exclude %s' is not valid" % exclude.e1)
-                        elif exclude.type == "NOTHING":
-                            error("Missing value for 'exclude'")
+                                error("Default value of model parameter '%s' depends on instance parameter '%s'"
+                                      % (pname, dep))
+                    else:
+                        if dep in gVariables:
+                            error("Parameter '%s' default value may not depend on variable '%s'" % (pname, dep))
+                        elif dep in gPortnames:
+                            error("Parameter '%s' default value may not depend on port '%s'" % (pname, dep))
+                        elif dep in gNodenames:
+                            error("Parameter '%s' default value may not depend on node '%s'" % (pname, dep))
+                        elif dep in gBranches:
+                            error("Parameter '%s' default value may not depend on branch '%s'" % (pname, dep))
+                        elif dep == "inf":
+                            error("Infinity (inf) may only be used in ranges; not a valid default value for parameter '%s'"
+                                  % pname)
                         else:
-                            warning("Unsupported exclusion of type %s" % exclude.type)
-                        val = parser.lex()
-                else:  # pragma: no cover
-                    fatal("Unexpected '%s' in parameter declaration" % string)
+                            error("Parameter '%s' default value depends on unknown identifier '%s'" % (pname, dep))
 
-        if in_module and parm.defv.type == "NUMBER":
-            num = parm.defv.number
-            if num in parm.exclude:
-                warning("Default value of %s=%d is excluded from range" % (parm.name, num))
-            elif parm.value_range != "nb":
-                if parm.min.type == "NUMBER" and (parm.min.number > num \
-                        or (parm.value_range in ["oc", "oo"] and parm.min.number == num)):
-                    warning("Default value of %s=%d is too small" % (parm.name, num))
-                elif parm.max.type == "NUMBER" and (parm.max.number < num \
-                        or (parm.value_range in ["co", "oo"] and parm.max.number == num)):
-                    warning("Default value of %s=%d is too large" % (parm.name, num))
-        if not in_module:
-            parm_list.append(parm)
+            if parm_or_alias != "aliasparam":
+                val = parser.lex()
+                parse_error = False
+                while parser.isIdentifier():
+                    string = parser.getString()
+                    if ptype == "string":
+                        val = parser.lex()
+                        if val == ord('\''):
+                            val = parser.lex()
+                        if val == ord('{'):
+                            val = parser.lex()
+                            while parser.isString():
+                                val = parser.lex()
+                                if val == ord(','):
+                                    val = parser.lex()
+                            if parser.isNumber():
+                                parse_error = True
+                                error("Invalid number in range for string parameter")
+                                break
+                        else:
+                            parse_error = True
+                            error("Invalid %s in range" % formatChar(val))
+                            break
+                        if val == ord('}'):
+                            val = parser.lex()
+                        else:
+                            parse_error = True
+                            error("Invalid %s in range" % formatChar(val))
+                            break
+                    elif string == "from":
+                        [val, parm.min, parm.max, parm.value_range] = parser.getParmRange(parm.name, "range")
+                    elif string == "exclude":
+                        parser.eatSpace()
+                        val = parser.peekChar()
+                        if val in ['[', '(']:
+                            # exclude range, parsed but ignored
+                            val = parser.getParmRange(parm.name, "exclude")[0]
+                        else:
+                            exclude = parser.getExpression()
+                            if exclude.type == "NUMBER":
+                                parm.exclude.append(exclude.number)
+                            elif exclude.type == "NAME":
+                                if exclude.e1 in gParameters:
+                                    gParameters[exclude.e1].used += 1
+                                else:
+                                    warning("Parameter range 'exclude %s' is not valid" % exclude.e1)
+                            elif exclude.type == "NOTHING":
+                                error("Missing value for 'exclude'")
+                            else:
+                                warning("Unsupported exclusion of type %s" % exclude.type)
+                            val = parser.lex()
+                    else:  # pragma: no cover
+                        fatal("Unexpected '%s' in parameter declaration" % string)
+
+            if in_module and parm.defv.type == "NUMBER":
+                num = parm.defv.number
+                if num in parm.exclude:
+                    warning("Default value of %s=%d is excluded from range" % (parm.name, num))
+                elif parm.value_range != "nb":
+                    if parm.min.type == "NUMBER" and (parm.min.number > num \
+                            or (parm.value_range in ["oc", "oo"] and parm.min.number == num)):
+                        warning("Default value of %s=%d is too small" % (parm.name, num))
+                    elif parm.max.type == "NUMBER" and (parm.max.number < num \
+                            or (parm.value_range in ["co", "oo"] and parm.max.number == num)):
+                        warning("Default value of %s=%d is too large" % (parm.name, num))
+            if not in_module:
+                parm_list.append(parm)
+
+        else:
+            if pname:
+                error("Incomplete %s specification for '%s'" % (parm_or_alias, pname))
+            else:
+                error("Incomplete %s specification" % parm_or_alias)
+            if val != ord(','):
+                return parm_list
 
     if in_module:
         if val != ord(';'):
@@ -5086,7 +5104,7 @@ def checkParmsAndVars():
                 warning("Operating-point variable '%s' differs only in case from parameter '%s'" % (var.name, parname))
             if var.oppt and (mult_i or mult_q) and var.non_zero_assign:
                 if var.units in ["A", "A/V", "mho"]:
-                    if not mult_i or not mult_i.name in var.factors:
+                    if not mult_i or mult_i.name not in var.factors:
                         if mult_i:
                             mname = mult_i.name
                         elif len(not_upper) == 0:  # pragma: no cover
@@ -5096,7 +5114,7 @@ def checkParmsAndVars():
                         warning("Operating-point variable '%s' with units '%s' not scaled by %s"
                                 % (var.name, var.units, mname))
                 elif var.units in ["C", "F"]:
-                    if not mult_q or not mult_q.name in var.factors:
+                    if not mult_q or mult_q.name not in var.factors:
                         if mult_q:
                             mname = mult_q.name
                         elif len(not_upper) == 0:
@@ -6049,6 +6067,9 @@ def checkBinning( vname, t_0, t_1, t_2, t_3, t_4, t_5, line ):
             elif pfx3+sfx3 == "" and (pfx1+sfx1 != "" or pfx2+sfx2 != ""):
                 warning("Binning equation to set '%s' involves '%s'" % (vname, t_3.asString()))
                 warned = True
+            gParameters[pname].binning = True
+            if vname in gVariables and pname not in gVariables[vname].zeros:
+                gVariables[vname].zeros.append(pname)
         new_pat = [vpfx+vsfx, pfx0+sfx0, fact1+op1, pfx1+sfx1, fact2+op2, pfx2+sfx2, fact3+op3, pfx3+sfx3,
                    fact4+op4, pfx4+sfx4, fact5+op5, pfx5+sfx5]
         if gBinning and (gVerbose or gDebug):
@@ -6096,7 +6117,7 @@ gCondBiasDForLastStmt = []
 
 
 def parseOther( line ):
-    global gStatementInCurrentBlock
+    global gHasAnalogBlock, gStatementInCurrentBlock
     global gLastDisplayTask, gLastLineWasEvent
 
     if gLoopTypeForNextStmt:
@@ -6137,6 +6158,7 @@ def parseOther( line ):
     if parser.isIdentifier():
         keywd = parser.getString()
         if keywd == "analog":
+            gHasAnalogBlock = True
             gStatementInCurrentBlock = True
             analog_block = "analog"
             if gCheckMultFactors == 1:
@@ -7261,9 +7283,13 @@ def checkConditionsForFinish(cond_in):
                 else:
                     vn = findVariableInScope(check_arg)
                     if vn in gVariables:
-                        for fac in gVariables[vn].zeros + gVariables[vn].cond_deps:
+                        vlist = gVariables[vn].zeros + gVariables[vn].cond_deps
+                        for fac in vlist:
                             if fac in gParameters:
                                 gParameters[fac].exclude.append(0)
+                                if gParameters[fac].binning:
+                                    if fac in gVariables[vn].zeros:
+                                        gVariables[vn].zeros.remove(fac)
 
 
 # create disciplines, else it's pointless to continue
@@ -7656,13 +7682,16 @@ def parseLines( lines ):
             #
             elif part.startswith("parameter") or part.startswith("aliasparam") or part.startswith("localparam") or \
                      part.startswith("inout") or part.startswith("input") or part.startswith("output") or \
-                    (part.startswith("real") and part[4].isspace()) or \
-                    (part.startswith("integer") and part[7].isspace()) or \
-                    (part.startswith("genvar") and part[6].isspace()) or \
-                    (part.startswith("string") and part[6].isspace()):
+                    (part.startswith("real") and (len(part) == 4 or part[4].isspace())) or \
+                    (part.startswith("integer") and (len(part) == 7 or part[7].isspace())) or \
+                    (part.startswith("genvar") and (len(part) == 6 or part[6].isspace())) or \
+                    (part.startswith("string") and (len(part) == 6 or part[6].isspace())):
                 is_port_dir = False
+                is_param_decl = False
                 if part.startswith("inout") or part.startswith("input") or part.startswith("output"):
                     is_port_dir = True
+                if part.startswith("parameter") or part.startswith("localparam"):
+                    is_param_decl = True
                 if part[-1] != ';' and i >= len(parts):
                     tmpline = part
                     tmpj = j
@@ -7672,7 +7701,10 @@ def parseLines( lines ):
                         if nextln != "":
                             nparts = nextln.split()
                             if nparts[0] in gVAMSkeywords and nparts[0] not in gMathFunctions:
-                                break
+                                if is_param_decl and nparts[0] in ["real", "integer", "string"]:
+                                    pass
+                                else:
+                                    break
                             if is_port_dir and (nparts[0] in ["inout", "input", "output"] or nparts[0] in gDisciplines):
                                 # missing ; so don't join this part
                                 break
@@ -7957,6 +7989,8 @@ def parseFile( filename ):
     continued_line = ""
     unclosed_parens = 0
     paren_continued_lines = 0
+    may_be_declaration = 0
+    extra_declare_indent = 0
     dos_format = -1
 
     # handle comments and line-continuation characters
@@ -8125,6 +8159,14 @@ def parseFile( filename ):
                             single_line_indent = 0
                     if indent != this_indent:
                         bad_indent = True
+                        if continued_line and may_be_declaration == 1:
+                            extra_declare_indent = (indent - this_indent)
+                            required_indent = indent
+                            this_indent = indent
+                        elif continued_line and stripped == "*);":
+                            if indent == this_indent - extra_declare_indent:
+                                bad_indent = False
+                                this_indent = indent
                         if indent > this_indent:
                             if optional_indent > 0 and optional_indent_reason == "ifdef" and indent_inside_ifdef == 0:
                                 style("Inconsistent indentation inside `ifdef (compare with line %d)"
@@ -8188,6 +8230,8 @@ def parseFile( filename ):
                         optional_indent_reason = ""
 
                     may_be_assign_or_contrib = 0
+                    if not continued_line:
+                        may_be_declaration = 0
                     if val == ord('`'):
                         val = parser.lex()
                         if parser.isIdentifier():
@@ -8369,6 +8413,8 @@ def parseFile( filename ):
                                     num_parens -= 1
                                 elif val == ord(';') and num_parens == 0:
                                     single_line_indent = 0
+                        elif keywd in ["parameter", "real", "integer", "genvar", "string", "input", "output", "inout"]:
+                            may_be_declaration = 1
                         else:
                             val = parser.lex()
                             if val == ord('['):
@@ -8393,7 +8439,7 @@ def parseFile( filename ):
                                     if parser.getString() == "begin":
                                         optional_indent = 0
                                         required_indent += gSpcPerInd
-                    if bad_indent and continued_line != "" and indent > this_indent:
+                    if bad_indent and continued_line != "" and indent > this_indent and may_be_declaration == 0:
                         bad_indent = False
                     elif indent_this_define == 0 and not is_vams_compdir:
                         bad_indent = True
@@ -8411,6 +8457,11 @@ def parseFile( filename ):
                     if continued_line == "no_semicolon":
                         if stripped != "" and stripped[-1] == ';':
                             continued_line = ""
+                            if may_be_declaration:
+                                required_indent -= extra_declare_indent
+                                extra_declare_indent = 0
+                        elif may_be_declaration:
+                            may_be_declaration = 2
                     elif continued_line in ["parentheses", "attributes"]:
                         [unclosed_parens, num_attrib] = countParentheses(line, unclosed_parens, 1)
                         if continued_line == "parentheses":
@@ -8428,7 +8479,7 @@ def parseFile( filename ):
                     else:
                         continued_line = ""
                         if stripped != "" and stripped[-1] != ';':
-                            if may_be_assign_or_contrib:
+                            if may_be_assign_or_contrib or may_be_declaration:
                                 continued_line = "no_semicolon"
                             else:
                                 [num_parens, num_attrib] = countParentheses(line, 0, 0)
@@ -8556,6 +8607,9 @@ argpar.add_argument('-v', '--verbose',        help='turn on verbose mode', actio
 argpar.add_argument(      '--version',        help='print version number', action=VersionAction, nargs=0)
 cmdargs       = argpar.parse_args()
 gIncDir       = cmdargs.inc_dir
+for dir in gIncDir:
+    if not os.path.isdir(dir):
+        warning("Bad include directory: -I %s" % dir)
 gDebug        = cmdargs.debug
 gDefines      = cmdargs.define
 gBinning      = cmdargs.binning
