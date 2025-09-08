@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 """ VAMPyRE
     Verilog-A Model Pythonic Rule Enforcer
-    version 1.9.6, 12-June-2025
+    version 1.9.7, 8-Sep-2025
 
     intended for checking for issues like:
      1) hidden state (variables used before assigned)
@@ -52,7 +52,7 @@ from copy import deepcopy
 ################################################################################
 # global variables
 
-gVersionNumber = "1.9.6"
+gVersionNumber = "1.9.7"
 gModuleName    = ""
 gNatures       = {}
 gDisciplines   = {}
@@ -99,7 +99,7 @@ gBinningFactors   = {}
 gNoiseTypes       = []
 gSuperfluous      = False
 gCompactModel     = True
-gCheckMultFactors = 0
+gCheckMultFactors = False
 gUsesDDT          = False
 gPrDefVals        = False
 gPreProcess       = False
@@ -344,13 +344,15 @@ class Branch:
 
 class Contribution:
     """ Verilog-AMS contribution """
-    def __init__(self, acc):
+    def __init__(self, acc, node1, node2, disc, deps, factors, file, line):
         self.acc = acc
-        self.func = ""
-        self.node1 = ""
-        self.node2 = ""
-        self.branch = ""
-        self.discipline = ""
+        self.node1 = node1
+        self.node2 = node2
+        self.discipline = disc
+        self.deps = deps
+        self.rhs_factors = factors
+        self.file = file
+        self.line = line
 
 
 class Macro:
@@ -699,7 +701,7 @@ class Expression:
         elif self.type == "NUMBER":
             if isinstance(self.e1, str):  # original parsed string
                 ret = self.e1
-            elif self.is_int:
+            elif self.is_int:  # pragma: no cover
                 ret = str(int(self.number))
             else:
                 ret = str(self.number)
@@ -3418,25 +3420,28 @@ def resetMacros():
 
 # clear all module-scope items for new module
 def initializeModule():
-    global gParameters, gVariables, gHiddenState, gPortnames, gPortlist, gNodenames, gBranches, \
+    global gParameters, gVariables, gHiddenState, gUserFunctions, \
+           gPortnames, gPortlist, gNodenames, gBranches, \
            gMultScaled, gUsesDDT, gContribs, gBlocknames, gHasAnalogBlock, gAnalogBlock, \
-           gBinningPatterns, gBinningFactors, gNoiseTypes
-    gParameters      = {}
-    gVariables       = {}
-    gHiddenState     = {}
-    gPortnames       = {}
-    gPortlist        = ""
-    gNodenames       = {}
-    gBranches        = {}
-    gMultScaled      = {}
-    gUsesDDT         = False
-    gContribs        = {}
-    gBlocknames      = {}
-    gHasAnalogBlock  = False
-    gAnalogBlock     = []
-    gBinningPatterns = [[], []]
-    gBinningFactors  = {}
-    gNoiseTypes      = []
+           gBinningPatterns, gBinningFactors, gNoiseTypes, gCheckMultFactors
+    gParameters       = {}
+    gVariables        = {}
+    gHiddenState      = {}
+    gUserFunctions    = {}
+    gPortnames        = {}
+    gPortlist         = ""
+    gNodenames        = {}
+    gBranches         = {}
+    gMultScaled       = {}
+    gUsesDDT          = False
+    gContribs         = {}
+    gBlocknames       = {}
+    gHasAnalogBlock   = False
+    gAnalogBlock      = []
+    gBinningPatterns  = [[], []]
+    gBinningFactors   = {}
+    gNoiseTypes       = []
+    gCheckMultFactors = False
     resetMacros()
 
     # $temperature, $vt, $mfactor, $abstime
@@ -3807,7 +3812,7 @@ def parseParamDecl( line, attribs, in_module ):
         if valid and in_module:
             gParameters[pname] = parm
             if pname in gMultFactors:
-                gCheckMultFactors = 1
+                gCheckMultFactors = True
 
         if val == ord('['):
             parm.range = parser.getBusRange()
@@ -4269,111 +4274,6 @@ def checkDeclarationContext( decl_type ):
             error("%s declarations must preceed all statements" % decl_type)
 
 
-def classifyContribs():
-    global gCheckMultFactors
-    for contrib in gContribs.values():
-        acc = contrib.acc
-        func = ""
-        node1 = ""
-        node2 = ""
-        bran = ""
-        st = ""
-        for ch in acc:
-            if ch == '(':
-                if func or node1 or node2:
-                    # if (cond) I(a,b) <+ expr -> restart parsing
-                    node1 = ""
-                    node2 = ""
-                func = st
-                st = ""
-            elif ch == ',':
-                node1 = st
-                st = ""
-            elif ch == ')':
-                if node1 == "":
-                    node1 = st
-                else:
-                    node2 = st
-                st = ""
-            elif ch.isspace():
-                if func == "":
-                    st = ""
-            elif ch in ['<','>']:
-                pass
-            else:
-                st += ch
-        if node1 != "" and node1.find('[') > 0:
-            parts = node1.split('[')
-            node1 = parts[0]
-        if node2 != "" and node2.find('[') > 0:
-            parts = node2.split('[')
-            node2 = parts[0]
-        disc = ""
-        if node1 in gPortnames:
-            disc = gPortnames[node1].discipline
-        elif node1 in gNodenames:
-            disc = gNodenames[node1].discipline
-        elif node1 in gBranches:
-            bran = node1
-            br = gBranches[bran]
-            disc = br.discipline
-            node1 = br.node1
-            node2 = br.node2
-        contrib.func = func
-        contrib.node1 = node1
-        contrib.node2 = node2
-        contrib.branch = bran
-        contrib.discipline = disc
-    more = True
-    while more:
-        more = False
-        for contrib in gContribs.values():
-            if contrib.discipline == "electrical":
-                node1 = contrib.node1
-                node2 = contrib.node2
-                scale = False
-                scale = ""
-                if node1 in gPortnames:
-                    scale = True
-                    scale = node1
-                    port = gPortnames[node1]
-                    if not port.mult:
-                        port.mult = True
-                        gMultScaled[node1] = 1
-                        more = True
-                elif node1 in gNodenames and gNodenames[node1].mult:
-                    scale = True
-                    scale = node1
-                if node2 in gPortnames:
-                    scale = True
-                    scale = node2
-                    port = gPortnames[node2]
-                    if not port.mult:
-                        port.mult = True
-                        gMultScaled[node2] = 1
-                        more = True
-                elif node2 in gNodenames and gNodenames[node2].mult:
-                    scale = True
-                    scale = node2
-                if scale:
-                    if node1 in gNodenames:
-                        node = gNodenames[node1]
-                        if not node.mult:
-                            node.mult = True
-                            gMultScaled[node1] = 1
-                            more = True
-                    if node2 in gNodenames:
-                        node = gNodenames[node2]
-                        if not node.mult:
-                            node.mult = True
-                            gMultScaled[node2] = 1
-                            more = True
-                    if contrib.branch in gBranches:
-                        gBranches[contrib.branch].mult = True
-    gCheckMultFactors = 2
-# end of classifyContribs
-
-
 def registerContrib( type, node1, node2, cond_in, bias_dep_in ):
     [conds, bias_dep] = getCurrentConditions(cond_in, bias_dep_in)
     bname = ""
@@ -4449,7 +4349,7 @@ def getFactors( expr ):
         for mname in gMultFactors:
             if (mname in fac1 and mname not in fac2) or \
                (mname in fac2 and mname not in fac1):
-                error("Combining factors with different %s dependence" % mname)
+                error("Combining terms with different %s dependence" % mname)
         facs = [fac for fac in fac1 if fac in fac2]
         ret += facs
     return ret
@@ -4470,10 +4370,7 @@ def countMultFactors( mname, factors, noise ):
                 inside = fac
             count += 1
         elif fac in gMultFactors and fac not in errs:
-            if mname in factors:
-                error("Contribution has unexpected factor of %s" % fac)
-            else:
-                error("Contribution has unexpected factor of %s (expected %s)" % (fac, mname))
+            error("Contribution has unexpected factor of %s" % fac)
             errs.append(fac)
     if count > 1:
         error("Contribution has extra factor of %s" % mname)
@@ -4481,6 +4378,7 @@ def countMultFactors( mname, factors, noise ):
         error("Factor '%s' should be inside call to %s()" % (inside, noise))
 
 
+# split expr into an array of additive terms
 def splitAdditiveTerms( expr ):
     parts = []
     more = expr
@@ -4497,87 +4395,188 @@ def splitAdditiveTerms( expr ):
     return parts
 
 
-def checkMultFactors( rhs ):
-    parts = []
-    more = [rhs]
+# get any multiplicative parameters/variables
+def extractPrefactor( expr ):
+    prefactor = False
+    rest = expr
+    if rest.type == "NAME":
+        prefactor = expr
+        rest = False
+    elif rest.type == "*":
+        [p1, r1] = extractPrefactor(rest.e1)
+        [p2, r2] = extractPrefactor(rest.e2)
+        if p1:
+            if p2:
+                prefactor = Expression("*")
+                prefactor.e1 = p1
+                prefactor.e2 = p2
+            else:
+                prefactor = p1
+        else:
+            prefactor = p2
+        if r1:
+            if r2:
+                rest = Expression("*")
+                rest.e1 = r1
+                rest.e2 = r2
+            else:
+                rest = r1
+        else:
+            rest = r2
+    return [prefactor, rest]
 
-    if rhs.type == "*":
-        if rhs.e1.type == "NAME" and rhs.e2.type in ["+", "-"]:
-            # a * (b + c + ... + z) => a*b + a*c + ... + a*z
-            more = []
-            parts = splitAdditiveTerms([rhs.e2])
-            for part in parts:
-                new_part = Expression("*")
-                new_part.e1 = Expression("NAME")
-                new_part.e1.e1 = rhs.e1.e1
-                new_part.e2 = part
-                more.append(new_part)
-        elif rhs.e2.type == "NAME" and rhs.e1.type in ["+", "-"]:
-            # (a + b + ... + z) * c => a*c + b*c + ... + z*c
-            more = []
-            parts = splitAdditiveTerms([rhs.e1])
-            for part in parts:
-                new_part = Expression("*")
-                new_part.e1 = part
-                new_part.e2 = Expression("NAME")
-                new_part.e2.e1 = rhs.e2.e1
-                more.append(new_part)
 
-    parts = splitAdditiveTerms(more)
-
-    # classify
+# get an array of arrays of factors (sum-of-products form)
+# for mult-factor checking
+def getFactorArray( expr ):
+    [prefactor, rest] = extractPrefactor(expr)
+    if prefactor and rest and rest.type in ["+", "-"]:
+        # a * (b + c + ... + z) => a*b + a*c + ... + a*z
+        expr_array = []
+        parts = splitAdditiveTerms([rest])
+        for part in parts:
+            new_part = Expression("*")
+            new_part.e1 = prefactor
+            new_part.e2 = part
+            expr_array.append(new_part)
+    else:
+        expr_array = [expr]
+    parts = splitAdditiveTerms(expr_array)
+    rhs_factors = []
     for part in parts:
         if part.type == "NUMBER" and part.number == 0:
             continue
         factors = getFactors(part)
-        if "flicker_noise" in factors:
-            if "mult_fn" in factors:
-                countMultFactors("mult_fn", factors, "flicker_noise")
-            elif "MULT_FN" in factors:
-                countMultFactors("MULT_FN", factors, "flicker_noise")
-            elif "MULT_I" in factors:
-                error("Flicker noise contribution uses MULT_I instead of MULT_FN")
-            elif "mult_i" in factors:
-                error("Flicker noise contribution uses mult_i instead of mult_fn")
-            elif "MULT_FN" in gParameters:
-                error("Flicker noise contribution missing MULT_FN")
-            else:
-                error("Flicker noise contribution missing mult_fn")
-        elif "white_noise" in factors:
-            if "mult_i" in factors:
-                countMultFactors("mult_i", factors, "white_noise")
-            elif "MULT_I" in factors:
-                countMultFactors("MULT_I", factors, "white_noise")
-            elif "MULT_I" in gParameters:
-                error("Noise contribution missing MULT_I")
-            else:
-                error("Noise contribution missing mult_i")
-        elif "ddt" in factors:
-            if "mult_q" in factors:
-                countMultFactors("mult_q", factors, "")
-            elif "MULT_Q" in factors:
-                countMultFactors("MULT_Q", factors, "")
-            elif "MULT_I" in factors:
-                error("Charge contribution uses MULT_I instead of MULT_Q")
-            elif "mult_i" in factors:
-                error("Charge contribution uses mult_i instead of mult_q")
-            elif "MULT_Q" in gParameters:
-                error("Charge contribution missing MULT_Q")
-            else:
-                error("Charge contribution missing mult_q")
+        rhs_factors.append(factors)
+    return rhs_factors
+
+
+def checkMultFactors( ):
+    more = True
+    while more:
+        more = False
+        for contrib in gContribs.values():
+            if contrib.discipline == "electrical":
+                node1 = contrib.node1
+                node2 = contrib.node2
+                branch = False
+                if node1 in gBranches:
+                    branch = gBranches[node1]
+                    node1 = branch.node1
+                    node2 = branch.node2
+                scale = False
+                if node1 in gPortnames:
+                    scale = True
+                    port = gPortnames[node1]
+                    if not port.mult:
+                        port.mult = True
+                        gMultScaled[node1] = 1
+                        more = True
+                    if branch and not branch.mult:
+                        branch.mult = True
+                        more = True
+                elif node1 in gNodenames and gNodenames[node1].mult:
+                    scale = True
+                    if branch and not branch.mult:
+                        branch.mult = True
+                        more = True
+                if node2 in gPortnames:
+                    scale = True
+                    port = gPortnames[node2]
+                    if not port.mult:
+                        port.mult = True
+                        gMultScaled[node2] = 1
+                        more = True
+                    if branch and not branch.mult:
+                        branch.mult = True
+                        more = True
+                elif node2 in gNodenames and gNodenames[node2].mult:
+                    scale = True
+                    if branch and not branch.mult:
+                        branch.mult = True
+                        more = True
+                if scale:
+                    if node1 in gNodenames:
+                        node = gNodenames[node1]
+                        if not node.mult:
+                            node.mult = True
+                            gMultScaled[node1] = 1
+                            more = True
+                    if node2 in gNodenames:
+                        node = gNodenames[node2]
+                        if not node.mult:
+                            node.mult = True
+                            gMultScaled[node2] = 1
+                            more = True
+
+    for contrib in gContribs.values():
+        nname1 = contrib.node1
+        if contrib.acc == "I" and \
+                ((nname1 in gPortnames and gPortnames[nname1].mult) or \
+                 (nname1 in gNodenames and gNodenames[nname1].mult) or \
+                 (nname1 in gBranches and gBranches[nname1].mult)) :
+            gFileName.append(contrib.file)
+            gLineNo.append(contrib.line)
+            for factors in contrib.rhs_factors:
+                if "flicker_noise" in factors:
+                    if "mult_fn" in factors:
+                        countMultFactors("mult_fn", factors, "flicker_noise")
+                    elif "MULT_FN" in factors:
+                        countMultFactors("MULT_FN", factors, "flicker_noise")
+                    elif "MULT_I" in factors:
+                        error("Flicker noise contribution uses MULT_I instead of MULT_FN")
+                    elif "mult_i" in factors:
+                        error("Flicker noise contribution uses mult_i instead of mult_fn")
+                    elif "MULT_FN" in gParameters:
+                        error("Flicker noise contribution missing MULT_FN")
+                    else:
+                        error("Flicker noise contribution missing mult_fn")
+                elif "white_noise" in factors:
+                    if "mult_i" in factors:
+                        countMultFactors("mult_i", factors, "white_noise")
+                    elif "MULT_I" in factors:
+                        countMultFactors("MULT_I", factors, "white_noise")
+                    elif "MULT_I" in gParameters:
+                        error("Noise contribution missing MULT_I")
+                    else:
+                        error("Noise contribution missing mult_i")
+                elif "ddt" in factors:
+                    if "mult_q" in factors:
+                        countMultFactors("mult_q", factors, "")
+                    elif "MULT_Q" in factors:
+                        countMultFactors("MULT_Q", factors, "")
+                    elif "MULT_I" in factors:
+                        error("Charge contribution uses MULT_I instead of MULT_Q")
+                    elif "mult_i" in factors:
+                        error("Charge contribution uses mult_i instead of mult_q")
+                    elif "MULT_Q" in gParameters:
+                        error("Charge contribution missing MULT_Q")
+                    else:
+                        error("Charge contribution missing mult_q")
+                else:
+                    if "mult_i" in factors:
+                        countMultFactors("mult_i", factors, "")
+                    elif "MULT_I" in factors:
+                        countMultFactors("MULT_I", factors, "")
+                    elif "MULT_Q" in factors:
+                        error("Current contribution uses MULT_Q instead of MULT_I")
+                    elif "mult_q" in factors:
+                        error("Current contribution uses mult_q instead of mult_i")
+                    elif "MULT_I" in gParameters:
+                        error("Current contribution missing MULT_I")
+                    else:
+                        error("Current contribution missing mult_i")
+            gLineNo.pop()
+            gFileName.pop()
         else:
-            if "mult_i" in factors:
-                countMultFactors("mult_i", factors, "")
-            elif "MULT_I" in factors:
-                countMultFactors("MULT_I", factors, "")
-            elif "MULT_Q" in factors:
-                error("Current contribution uses MULT_Q instead of MULT_I")
-            elif "mult_q" in factors:
-                error("Current contribution uses mult_q instead of mult_i")
-            elif "MULT_I" in gParameters:
-                error("Current contribution missing MULT_I")
-            else:
-                error("Current contribution missing mult_i")
+            for mult in gMultFactors:
+                if mult in contrib.deps:
+                    gFileName.append(contrib.file)
+                    gLineNo.append(contrib.line)
+                    error("Unexpected '%s' in branch contribution" % mult)
+                    gLineNo.pop()
+                    gFileName.pop()
+# end of checkMultFactors
 
 
 def checkPorts():
@@ -5752,7 +5751,7 @@ def compareUnits( num1, den1, cnt1, num2, den2, cnt2, add ):
         elif fac in num1:
             idx = num1.index(fac)
             num1[idx] = ""
-        else:
+        else:  # pragma: no cover
             den1.append(fac)
     for i in range(len(num1)):
         fac = num1[i]
@@ -6161,8 +6160,6 @@ def parseOther( line ):
             gHasAnalogBlock = True
             gStatementInCurrentBlock = True
             analog_block = "analog"
-            if gCheckMultFactors == 1:
-                classifyContribs()
             val = parser.lex()
             keywd = parser.getString()
             if keywd == "initial":
@@ -6985,15 +6982,9 @@ def parseOther( line ):
                             if ddt > 1:
                                 error("Contribution to '%s' is nonlinear in ddt()" % acc_ref)
                         if gCheckMultFactors:
-                            if acc == "I" and \
-                                    ((nname1 in gPortnames and gPortnames[nname1].mult) or \
-                                     (nname1 in gNodenames and gNodenames[nname1].mult) or \
-                                     (nname1 in gBranches and gBranches[nname1].mult)) :
-                                checkMultFactors(rhs)
-                            else:
-                                for mult in gMultFactors:
-                                    if mult in deps:
-                                        error("Unexpected '%s' in branch contribution" % mult)
+                            rhs_factors = getFactorArray(rhs)
+                            contrib = Contribution(acc, nname1, nname2, dname, deps, rhs_factors, gFileName[-1], gLineNo[-1])
+                            gContribs[len(gContribs)] = contrib
                         # check dependencies again, but ignore bias_dep in _noise calls
                         deps = rhs.getDependencies(False, True, True)
                         [bias_dep, biases, ddt] = checkDependencies(deps, "Branch contribution depends on",
@@ -7289,7 +7280,9 @@ def checkConditionsForFinish(cond_in):
                                 gParameters[fac].exclude.append(0)
                                 if gParameters[fac].binning:
                                     if fac in gVariables[vn].zeros:
-                                        gVariables[vn].zeros.remove(fac)
+                                        for var in gVariables.values():
+                                            if fac in var.zeros:
+                                                var.zeros.remove(fac)
 
 
 # create disciplines, else it's pointless to continue
@@ -7329,7 +7322,7 @@ def handleCompilerDirectives( line ):
 
     indent = 0
     if gPreProcess:
-        indent = getIndent(line)
+        indent = getIndent(line, True)
     line = line.strip()
     if line == "":
         return line
@@ -7496,7 +7489,7 @@ def handleCompilerDirectives( line ):
         line = ""  # done with this line
     elif gPreProcess:
         if indent < 0: # tab
-            indent = gSpcPerInd
+            indent = (-indent)*gSpcPerInd
         line = (indent * " ") + line
 
     if line.find("`") >= 0:
@@ -7506,17 +7499,12 @@ def handleCompilerDirectives( line ):
 # end of handleCompilerDirectives
 
 
-def preProcessNaturesAndContribs( lines ):
+def preProcessNatures( lines ):
     # preprocess so idt_natures are defined
     for line in lines:
         gLineNo[-1] += 1
         if line.startswith("nature") and len(gScopeList) == 0:
             parseNatureDecl(line, False)
-        elif line.find("<+") > 0:
-            parts = line.split("<+")
-            contrib = Contribution(parts[0].strip())
-            key = len(gContribs)
-            gContribs[key] = contrib
 
 
 def preProcessLines( lines ):
@@ -7627,6 +7615,8 @@ def parseLines( lines ):
                 checkPorts()
                 checkParmsAndVars()
                 checkInternalNodes()
+                if gCheckMultFactors:
+                    checkMultFactors()
 
             # functions
             #
@@ -7834,12 +7824,16 @@ def removeComments( line, in_comment ):
     return [retstr, in_comment]
 
 
-def getIndent( line ):
+def getIndent( line, preproc ):
     num_spaces = 0
     for ch in line:
         if ch == '\t':  # TAB discouraged
-            return -1
-        if ch == ' ':
+            if num_spaces > 0 or not preproc:
+                return -1
+            num_spaces -= 1
+        elif ch == ' ':
+            if num_spaces < 0:
+                return -1
             num_spaces += 1
         else:
             break
@@ -7954,7 +7948,14 @@ def parseFile( filename ):
             if not gPreProcess:
                 warning("Non-standard encoding in file %s (windows-1252)" % filename)
         except:
-            fatal("Failed to open file: %s" % filename)
+            try:
+                with open(filename, encoding='utf-8') as in_file:
+                    lines_of_code = in_file.readlines()
+                if not gPreProcess:
+                    warning("Non-standard encoding in file %s (UTF-8)" % filename)
+            except:
+                fatal("Failed to open file: %s" % filename)
+
     gFileName.append(filename)
     gLineNo.append(0)
     initial_ifdef = len(gIfDefStatus)
@@ -8037,7 +8038,7 @@ def parseFile( filename ):
                 [line, in_comment] = removeComments(line, in_comment)
             if check_style:
                 # getIndent from orig_line to check indent of comments
-                indent = getIndent(orig_line)
+                indent = getIndent(orig_line, False)
                 fixed_line = orig_line.rstrip() + "\n"
                 stripped = line.strip()
                 if stripped == "":
@@ -8526,7 +8527,7 @@ def parseFile( filename ):
 
     # process the lines
     gLineNo[-1] = 0
-    preProcessNaturesAndContribs(lines_to_parse)
+    preProcessNatures(lines_to_parse)
     gLineNo[-1] = 0
     if gPreProcess:
         lines_of_code = preProcessLines(lines_to_parse)
