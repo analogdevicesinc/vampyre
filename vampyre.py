@@ -86,6 +86,7 @@ gFileName         = []
 gLineNo           = []
 gSubline          = 0
 gIncDir           = []
+gIncludeStack     = []  # files currently open, to detect circular `include
 gDebug            = False
 gDefines          = []
 gFixIndent        = False
@@ -1257,7 +1258,7 @@ class Parser:
                     self.getChar()
                     pname = ""
                     ch = self.peekChar()
-                    while ch not in [0, '>', ')']:
+                    while ch not in ["", '>', ')']:
                         pname += self.getChar()
                         ch = self.peekChar()
                     if ch == '>':
@@ -3121,8 +3122,13 @@ def findFirstUnquotedTic( line, start ):
 
 def expandMacro( line ):
     start = 0
+    num_expansions = 0
     pos = findFirstUnquotedTic(line, start)
     while pos >= 0:
+        num_expansions += 1
+        if num_expansions > 1000:
+            error("Recursive macro expansion; expanded 1000 macros in one line of code")
+            break
         name = ""
         i = pos + 1
         while i < len(line) and (line[i].isalnum() or line[i] == '_'):
@@ -8073,6 +8079,12 @@ def countParentheses( line, num_parens, num_attrib ):
 
 
 def parseFile( filename ):
+    realpath = os.path.realpath(filename)
+    if realpath in gIncludeStack:
+        error("Circular `include of file %s" % filename)
+        return []
+    gIncludeStack.append(realpath)
+
     if not gPreProcess:
         print("Reading %s" % filename)
 
@@ -8575,15 +8587,15 @@ def parseFile( filename ):
                             val = parser.lex()
                             if val == ord('['):
                                 rest = parser.peekRestOfLine()
-                                if rest.find("]"):
-                                    while val != ord(']'):
+                                if rest.find("]") >= 0:
+                                    while val != ord(']') and val != 0:
                                         val = parser.lex()
                                     val = parser.lex()
                             if val == ord('='):
                                 may_be_assign_or_contrib = 1
                             elif val == ord('('):
                                 rest = parser.peekRestOfLine()
-                                if rest.find("<+"):
+                                if rest.find("<+") >= 0:
                                     may_be_assign_or_contrib = 2
                     elif in_case_block:
                         if val == ord('('):
@@ -8695,6 +8707,7 @@ def parseFile( filename ):
             gIfDefStatus.pop()
 
     # done with this file
+    gIncludeStack.pop()
     gFileName.pop()
     gLineNo.pop()
     if len(gFileName) == 0 and gScopeList:
