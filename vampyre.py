@@ -3120,21 +3120,46 @@ def findFirstUnquotedTic( line, start ):
     return pos
 
 
+def macroTextReferences( text, name ):
+    # does macro text invoke `name (as opposed to merely containing the letters)?
+    idx = text.find("`" + name)
+    while idx >= 0:
+        end = idx + len(name) + 1
+        if end >= len(text) or not (text[end].isalnum() or text[end] == '_'):
+            return True
+        idx = text.find("`" + name, idx + 1)
+    return False
+# end of macroTextReferences
+
+
 def expandMacro( line ):
     start = 0
-    num_expansions = 0
+    # macros whose expansion encloses the current position, as
+    # [name, end, text] triples, used to detect recursive expansion
+    active = []
     pos = findFirstUnquotedTic(line, start)
     while pos >= 0:
-        num_expansions += 1
-        if num_expansions > 1000:
-            error("Recursive macro expansion; expanded 1000 macros in one line of code")
-            break
+        while active and active[-1][1] <= pos:
+            active.pop()
         name = ""
         i = pos + 1
         while i < len(line) and (line[i].isalnum() or line[i] == '_'):
             name += line[i]
             i += 1
         if name in gMacros:
+            recursive = False
+            if name in [act[0] for act in active]:
+                # already being expanded; but a call that arrived as a macro
+                # argument is not recursive, only one from a macro's own text
+                for act in active:
+                    if macroTextReferences(act[2], name):
+                        recursive = True
+                        break
+            if recursive:
+                error("Recursive expansion of macro `%s" % name)
+                start = i
+                pos = findFirstUnquotedTic(line, start)
+                continue
             gMacros[name].used = True
             text = gMacros[name].text
             args = gMacros[name].args
@@ -3188,6 +3213,10 @@ def expandMacro( line ):
             string += text
             string += line[i:]
             line = string
+            delta = len(text) - (i - pos)
+            for act in active:
+                act[1] += delta
+            active.append([name, pos + len(text), gMacros[name].text])
         elif name in ["ifdef", "ifndef"]:
             ts = i
             while line[ts].isspace():
@@ -3222,6 +3251,9 @@ def expandMacro( line ):
             string += ifdef_text
             string += line[i:]
             line = string
+            delta = len(ifdef_text) - (i - pos)
+            for act in active:
+                act[1] += delta
         elif name in ["else", "elsif", "endif"]:  # pragma: no cover
             fatal("Found `%s in macro text without corresponding `ifdef" % name)
         elif name in gVAMScompdir:
