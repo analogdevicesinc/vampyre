@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 """ VAMPyRE
     Verilog-A Model Pythonic Rule Enforcer
-    version 1.9.8, 04-Dec-2025
+    version 1.9.9, 30-Nov-2026
 
     intended for checking for issues like:
      1) hidden state (variables used before assigned)
@@ -27,7 +27,7 @@
     15) superfluous assignments
     16) order-of-operation problems with macro expansions
 
-    Copyright (c) 2025 Analog Devices, Inc.
+    Copyright (c) 2026 Analog Devices, Inc.
 
     Licensed under Educational Community License, Version 2.0 (the "License");
     you may not use this file except in compliance with the License. You may
@@ -52,7 +52,7 @@ from copy import deepcopy
 ################################################################################
 # global variables
 
-gVersionNumber = "1.9.8"
+gVersionNumber = "1.9.9"
 gModuleName    = ""
 gNatures       = {}
 gDisciplines   = {}
@@ -103,6 +103,7 @@ gCheckMultFactors = False
 gUsesDDT          = False
 gPrDefVals        = False
 gPreProcess       = False
+gIncludes         = []
 
 # dictionaries to track how many of each type of message
 gErrorMsgDict   = {}
@@ -281,7 +282,9 @@ class Variable:
     def __init__(self, name, type, oppt, file, line):
         self.name = name
         self.type = type              # real, integer, string
+        self.direction = ""           # inout, input, output (for function variables)
         self.range = []
+        self.regsize = []             # register size
         self.oppt = oppt              # operating-point variable
         self.units = ""               # units (only for oppt)
         self.declare = [file, line]
@@ -299,6 +302,7 @@ class Variable:
         self.ddt_use = 0              # involves ddt: 0=no, 1=linear, 2=nonlinear
         self.func_name_arg = ["", 0]  # tracing whether function output arg is used
         self.integer_vals = []        # bias-independent integer values, if any
+        self.gmin = False             # True if variable is set by $simparam("gmin")
 
 
 class Access:
@@ -323,6 +327,7 @@ class Port:
         self.discipline = ""  # electrical, thermal, ...
         self.declare = [file, line]
         self.is_bus = False
+        self.optional = False
         self.msb = 0
         self.lsb = 0
         self.mult = False     # whether contributions to this node need mult scaling
@@ -345,13 +350,16 @@ class Branch:
 
 class Contribution:
     """ Verilog-AMS contribution """
-    def __init__(self, acc, node1, node2, disc, deps, factors, file, line):
+    def __init__(self, acc, ctype, node1, node2, disc, rhs, deps, factors, conds, file, line):
         self.acc = acc
+        self.ctype = ctype
         self.node1 = node1
         self.node2 = node2
         self.discipline = disc
+        self.rhs = rhs
         self.deps = deps
         self.rhs_factors = factors
+        self.conds = conds
         self.file = file
         self.line = line
 
@@ -372,6 +380,7 @@ class Function:
         self.type = type       # real, integer, string
         self.args = []
         self.inputs = []
+        self.inouts = []
         self.outputs = []
         self.used = False      # whether used
         self.outarg_used = []  # whether output args are used in any call to the function
@@ -473,6 +482,7 @@ class Expression:
                     if self.e1 == "$port_connected":
                         if nname in gPortnames:
                             gPortnames[nname].used = True
+                            gPortnames[nname].optional = True
                         elif do_warn:
                             error("Invalid argument '%s' to %s, must be a port" % (nname, self.e1))
                     elif self.e1 == "$param_given":
@@ -482,6 +492,9 @@ class Expression:
                             error("Invalid argument '%s' to %s, must be a parameter" % (nname, self.e1))
                 elif do_warn:
                     error("Incorrect number of arguments to %s" % self.e1)
+            elif self.e1 == "$simparam":
+                if len(self.args) > 0 and self.args[0].e1 == "\"gmin\"":
+                    deps = ["$simparam(gmin)"]
             elif self.e1 == "limexp":
                 if len(self.args) == 1:
                     arg = self.args[0]
@@ -492,6 +505,8 @@ class Expression:
                         warning("Call to %s(%s), but argument is not bias-dependent"
                                 % (self.e1, arg.asString()))
                 # else: warning issued elsewhere
+            elif self.e1 == "$vt":
+                gVariables["$vt"].used = True
             elif self.e1 == "$limit":
                 if len(self.args) == 0:
                     if do_warn:
@@ -1257,7 +1272,7 @@ class Parser:
                     self.getChar()
                     pname = ""
                     ch = self.peekChar()
-                    while ch not in [0, '>', ')']:
+                    while ch not in ['', '>', ')', ';']:
                         pname += self.getChar()
                         ch = self.peekChar()
                     if ch == '>':
@@ -1728,6 +1743,8 @@ class Parser:
             oper = self.getOper()
             lhs = expr
             rhs = self.parseBitOr(is_cond, do_warn)
+            if do_warn and gCompactModel:
+                checkLogicOperReal(oper, lhs, rhs)
             expr = Expression(oper)
             expr.e1 = lhs
             expr.e2 = rhs
@@ -1739,6 +1756,8 @@ class Parser:
             oper = self.getOper()
             lhs = expr
             rhs = self.parseLogicalAnd(is_cond, do_warn)
+            if do_warn and gCompactModel and lhs.type == "NAME" and rhs.type == "NAME":
+                checkLogicOperReal(oper, lhs, rhs)
             expr = Expression(oper)
             expr.e1 = lhs
             expr.e2 = rhs
@@ -1814,6 +1833,20 @@ class Parser:
                         lsb = var.range[1]
                         if (index > msb and index > lsb) or (index < msb and index < lsb):
                             error("Invalid index %d, variable '%s' range is [%d:%d]" % (index, name, msb, lsb))
+                    elif name not in gParameters and len(var.regsize) == 2:
+                        msb = var.regsize[0]
+                        lsb = var.regsize[1]
+                        if (index > msb and index > lsb) or (index < msb and index < lsb):
+                            error("Invalid index %d, variable '%s' range is [%d:%d]" % (index, name, msb, lsb))
+                        if self.peekChar() == ":":
+                            self.getChar()
+                            sel = self.getExpression()
+                            if sel.type == "NUMBER":
+                                index = sel.number
+                                if (index > msb and index > lsb) or (index < msb and index < lsb):
+                                    error("Invalid index %d, variable '%s' range is [%d:%d]" % (index, name, msb, lsb))
+                            elif gVerbose:  # pragma: no cover
+                                notice("Not validating vector index '%s[%s]'" % (name, sel.asString()))
                     elif var.range == []:
                         error("Identifier '%s' is not an array, cannot index" % name)
                     else:  # pragma: no cover
@@ -2624,6 +2657,26 @@ def checkFuncArgNoConditions( arg ):
     return allows
 
 
+def checkLogicOperReal( oper, lhs, rhs ):
+    if lhs.type == "NAME" and rhs.type == "NAME":
+        lvar = False
+        if lhs.e1 in gParameters:
+            lvar = gParameters[lhs.e1]
+        else:
+            lname = findVariableInScope(lhs.e1)
+            if lname in gVariables:
+                lvar = gVariables[lname]
+        rvar = False
+        if rhs.e1 in gParameters:
+            rvar = gParameters[rhs.e1]
+        else:
+            rname = findVariableInScope(rhs.e1)
+            if rname in gVariables:
+                rvar = gVariables[rname]
+        if lvar and lvar.type == "real" and rvar and rvar.type == "real":
+            warning("Unexpected logical operation '%s %s %s'" % (lhs.e1, oper, rhs.e1))
+
+
 def checkIdentifierCollisions( basename, name, escaped, type ):
     valid = True
     if basename in gVAMSkeywords and not escaped:
@@ -2898,6 +2951,11 @@ def parseMacro( line ):
                 value = " " + line[i:].strip()
             else:
                 value = ""
+            idx = value.find('`' + name)
+            if idx > 0:
+                if len(value) <= (idx + len(name) + 1) or value[idx+len(name)+1].isspace():
+                    error("Recursive definition for macro %s" % name)
+                    value = ""
             if name in gVAMScompdir:
                 error("Invalid macro name '%s'" % name)
             else:
@@ -3022,6 +3080,8 @@ def replaceFormalWithActual( name, text, args, actuals, check_collision ):
             actual_check.append(0)
         elif expr.type in ["NUMBER", "NAME", "STRING", "FUNCCALL", "ARRAY", "EVENT"]:
             actual_check.append(0)
+        elif expr.type == "-" and not expr.e2 and expr.e1.type == "NAME" and expr.e1.e1 == "inf":
+            actual_check.append(0)
         else:
             actual_check.append(1)
     for i in range(len(args)):
@@ -3120,7 +3180,9 @@ def findFirstUnquotedTic( line, start ):
 
 
 def expandMacro( line ):
+    orig_line = line
     start = 0
+    expanding = {}
     pos = findFirstUnquotedTic(line, start)
     while pos >= 0:
         name = ""
@@ -3128,6 +3190,15 @@ def expandMacro( line ):
         while i < len(line) and (line[i].isalnum() or line[i] == '_'):
             name += line[i]
             i += 1
+        delkeys = []
+        for (nm, po) in expanding.items():
+            if pos > po:
+                delkeys.append(nm)
+        for nm in delkeys:
+            expanding.pop(nm)
+        if name in expanding and pos < expanding[name]:
+            error("Recursive macro %s" % name)
+            return orig_line
         if name in gMacros:
             gMacros[name].used = True
             text = gMacros[name].text
@@ -3178,6 +3249,12 @@ def expandMacro( line ):
                 error("Macro `%s called without arguments, expected %d" % (name, len(args)))
             if text and text[-1] == ';' and len(line) > i and line[i] == ';':
                 warning("Expansion of macro '%s' results in repeated ';'" % name)
+            expanding[name] = pos + len(name)
+            shift = len(text) - (i - pos)
+            if shift != 0:
+                for (nm, po) in expanding.items():
+                    if po > pos:
+                        expanding[nm] = po + shift
             string = line[0:pos]
             string += text
             string += line[i:]
@@ -3765,6 +3842,8 @@ def checkValidParmDependencies(parm, deps, usage):
                 if usage == "Default":
                     error("Infinity (inf) may only be used in ranges; not a valid default value for parameter '%s'"
                           % pname)
+            elif dep.find("$simparam") == 0:
+                pass
             else:
                 error("Parameter '%s' %s value depends on unknown identifier '%s'" % (pname, usage_l, dep))
 
@@ -4063,6 +4142,7 @@ def parseVariableDecl( line, attribs ):
 
     vtype = ""
     vname = ""
+    regsize = []
 
     parser = Parser(line)
     val = parser.lex()
@@ -4071,9 +4151,15 @@ def parseVariableDecl( line, attribs ):
         if vtype == "":
             if parser.isIdentifier():
                 vtype = parser.getString()
-                if vtype not in ["real", "integer", "genvar", "string"]:
+                if vtype == "reg":
+                    if gCompactModel:
+                        err_msg = "Registers are not supported in Verilog-A"
+                elif vtype not in ["real", "integer", "genvar", "string"]:
                     err_msg = ("Unexpected variable type '%s'" % vtype)
                 val = parser.lex()
+                if vtype == "reg" and val == ord('['):
+                    regsize = parser.getBusRange()
+                    val = parser.token
 
         if parser.isIdentifier():
             string = parser.getString()
@@ -4102,16 +4188,23 @@ def parseVariableDecl( line, attribs ):
                             unitstr = "units '" + units + "'"
                         warning("Unexpected multiplicity=%s for operating-point variable '%s' with %s"
                                 % (multi, var.name, unitstr), "multiplicity")
+                if regsize:
+                    var.regsize = regsize
                 gVariables[vname] = var
                 if gScopeList and gScopeList[-1].startswith("FUNCTION::"):
                     if gCurrentFunc:
-                        if string in gCurrentFunc.inputs:
+                        if string in gCurrentFunc.inputs or string in gCurrentFunc.inouts:
                             # hack, not really where it was assigned a value
                             var.assign = gLineNo[-1]
+                            if string in gCurrentFunc.inputs:
+                                var.direction = "input"
+                            else:  # pragma: no cover
+                                var.direction = "inout"
                         elif string in gCurrentFunc.outputs:
                             # marks the variable within the function as used
                             # (separate question whether the output is used outside the function)
                             var.used = True
+                            var.direction = "output"
             val = parser.lex()
             if val == ord('['):
                 gVariables[vname].range = parser.getBusRange()
@@ -4124,7 +4217,7 @@ def parseVariableDecl( line, attribs ):
         else:
             if vtype == "":  # pragma: no cover
                 fatal("Parse error looking for variable type")
-            elif vtype in ["real", "integer", "genvar", "string"]:
+            elif vtype in ["real", "integer", "genvar", "string", "reg"]:
                 err_msg = ("Missing identifier after '%s' " % vtype)
             elif parser.isNumber():
                 num = parser.getNumber()
@@ -4132,8 +4225,8 @@ def parseVariableDecl( line, attribs ):
                 val = parser.lex()
             else:
                 err_msg = ("Missing variable type before '%s' " % vtype)
-            if err_msg != "":
-                error(err_msg)
+        if err_msg != "":
+            error(err_msg)
 
         if val == ord(','):
             val = parser.lex()
@@ -4217,24 +4310,32 @@ def parsePortDirection( line ):
                             if valid and in_module:
                                 var = Variable(vname, ptype, False, gFileName[-1], gLineNo[-1])
                                 gVariables[vname] = var
-                                if pname in gCurrentFunc.inputs:
-                                    # hack, not really where it was assigned a value
-                                    var.assign = gLineNo[-1]
-                                elif pname in gCurrentFunc.outputs:
+                                if pname in gCurrentFunc.outputs:
                                     # marks the variable within the function as used
                                     # (separate question whether the output is used outside the function)
                                     var.used = True
+                                    var.direction = "output"
+                                else:
+                                    # hack, not really where it was assigned a value
+                                    var.assign = gLineNo[-1]
+                                    if pname in gCurrentFunc.inputs:
+                                        var.direction = "input"
+                                    else:
+                                        var.direction = "inout"
                         else:
                             error("Function '%s' already had an argument '%s'"
                                   % (gCurrentFunc.name, pname))
                     else:
                         gCurrentFunc.args.append(pname)
-                        if ptype in ["input", "inout"]:
-                            gCurrentFunc.inputs.append(pname)
-                            gCurrentFunc.outarg_used.append(True)
-                        else:
+                        if ptype == "output":
                             gCurrentFunc.outputs.append(pname)
                             gCurrentFunc.outarg_used.append(False)
+                        else:
+                            gCurrentFunc.outarg_used.append(True)
+                            if ptype == "input":
+                                gCurrentFunc.inputs.append(pname)
+                            else:
+                                gCurrentFunc.inouts.append(pname)
                 else:  # pragma: no cover
                     fatal("Programming error %s" % gScopeList[-1])
             elif ptype in ["real", "integer", "string"]:
@@ -4513,6 +4614,7 @@ def getFactorArray( expr ):
 
 def checkMultFactors( ):
     more = True
+    # determine which nodes should have scaled contributions
     while more:
         more = False
         for contrib in gContribs.values():
@@ -4853,6 +4955,147 @@ def checkInternalNodes():
 # end of checkInternalNodes
 
 
+def contribProblem( rhs ):
+    fname = ""
+    if rhs.type == "FUNCCALL":
+        fname = rhs.e1
+    elif rhs.type == "/" and rhs.e1.type == "FUNCCALL" and rhs.e2.type == "NAME":
+        fname = rhs.e1.e1
+    if fname and fname in gAccessFuncs:
+        # I(node) <+ V(node)/R is ok
+        return False
+    return True
+
+
+# look for nodes (or optional terminals) with only a single contribution
+def checkContribs():
+    nlist = []
+    for port in gPortnames.values():
+        if port.optional:
+            nlist.append(port.name)
+    for node in gNodenames.values():
+        nlist.append(node.name)
+    fcount = {}
+    pcount = {}
+    for contrib in gContribs.values():
+        node1 = contrib.node1
+        node2 = contrib.node2
+        branch = False
+        if node1 in gBranches:
+            branch = gBranches[node1]
+            node1 = branch.node1
+            node2 = branch.node2
+        if contrib.ctype == "flow":
+            if node1 in fcount:
+                fcount[node1].append(contrib)
+            else:
+                fcount[node1] = [contrib]
+            if node2 in fcount:
+                fcount[node2].append(contrib)
+            else:
+                fcount[node2] = [contrib]
+        elif contrib.ctype == "potential":
+            if node1 in pcount:
+                pcount[node1].append(contrib)
+            else:
+                pcount[node1] = [contrib]
+            if node2 in pcount:
+                pcount[node2].append(contrib)
+            else:
+                pcount[node2] = [contrib]
+    for node in nlist:
+        if node in fcount and len(fcount[node]) == 1:
+            contrib = fcount[node][0]
+            bad = contribProblem(contrib.rhs)
+            if bad and node in pcount:
+                prev = ""
+                for pc in pcount[node]:
+                    if pc.conds == "" or pc.conds == contrib.conds \
+                        or (prev and prev == "NOT(" + pc.conds + ")") \
+                        or (prev and pc.conds == "NOT(" + prev + ")"):
+                        bad = False
+                    prev = pc.conds
+            if bad:
+                gFileName.append(contrib.file)
+                gLineNo.append(contrib.line)
+                warning("Single flow contribution to node %s" % node)
+                gLineNo.pop()
+                gFileName.pop()
+# end of checkContribs
+
+
+def checkGmin(acc, pname, node1, node2, deps, expr):
+    gmin_name = False
+    if  "$simparam(gmin)" in deps:
+        gmin_name = "$simparam(gmin)"
+    else:
+        for dep in deps:
+            vname = findVariableInScope(dep)
+            if vname in gVariables:
+                var = gVariables[vname]
+                if var.gmin :
+                    gmin_name = var.name
+                    break
+    if gmin_name:
+        branch = False
+        if node1 in gBranches:
+            acc1 = ("%s(%s)" % (acc, node1))
+            branch = gBranches[node1]
+            node1 = branch.node1
+            node2 = branch.node2
+        else:
+            acc1 = ("%s(%s,%s)" % (acc, node1, node2))
+        acc2n1 = ("%s(%s)" % (pname, node1))
+        acc2n2 = ("%s(%s)" % (pname, node2))
+        have_n1 = False
+        have_n2 = False
+
+        terms = getAdditiveTerms(expr, 1)
+        for term in [item[0] for item in terms]:
+            deps = term.getDependencies(False, False, True)
+            match = False
+            for dep in deps:
+                if dep == gmin_name:
+                    match = True
+                    break
+                vname = findVariableInScope(dep)
+                if vname == gmin_name:
+                    match = True
+                    break
+            if match:
+                biases = []
+                for dep in deps:
+                    vname = findVariableInScope(dep)
+                    if vname in gVariables:
+                        var = gVariables[vname]
+                        for bias in var.biases:
+                            biases.append(bias)
+                    elif len(dep) > len(pname) and dep[0:len(acc)] == pname:
+                        biases.append(dep)
+                if acc2n1 in biases:
+                    have_n1 = True
+                if acc2n2 in biases:
+                    have_n2 = True
+                if not have_n1 or not have_n2:
+                    instead = False
+                    for bias in biases:
+                        if len(bias) > len(pname) and bias[0:len(acc)] == pname:
+                            if bias not in [acc2n1, acc2n2]:
+                                instead = bias
+                    if instead:
+                        if not have_n1:
+                            warning("Missing %s in dependencies for gmin contribution to %s (but found %s)"
+                                    % (acc2n1, acc1, instead))
+                        else:
+                            warning("Missing %s in dependencies for gmin contribution to %s (but found %s)"
+                                    % (acc2n2, acc1, instead))
+                    else:
+                        warning("Missing %s in dependencies for gmin contribution" % acc2n2)
+        if gVerbose:
+            print("Contribution to %s includes gmin" % acc1)
+# end of checkGmin
+
+
 def checkMultDeclaration( parm ):
     if parm.model or not parm.inst or parm.type != "real":
         error("Parameter %s should be a real instance parameter" % parm.name)
@@ -4880,6 +5123,70 @@ def getPrimaryParameter( name, alt ):
         else:
             ret = gParameters[alt]
     return ret
+
+
+def getDtempParamName():
+    for par in gParameters.values():
+        if par.name.lower() in ["dtemp", "trise"]:
+            if par.is_alias and par.defv.type == "NAME":
+                return par.defv.e1
+            return par.name
+    return ""
+
+
+def isTemperatureRef(expr):
+    return expr.type == "NAME" and expr.e1 == "$temperature"
+
+
+def getAdditiveTerms(expr, sign=1):
+    if expr.type in ["+", "-"]:
+        if expr.e2:
+            terms = getAdditiveTerms(expr.e1, sign)
+            if expr.type == "-":
+                terms += getAdditiveTerms(expr.e2, -sign)
+            else:
+                terms += getAdditiveTerms(expr.e2, sign)
+        elif expr.type == "-":
+            terms = getAdditiveTerms(expr.e1, -sign)
+        else:
+            terms = getAdditiveTerms(expr.e1, sign)
+        return terms
+    return [[expr, sign]]
+
+
+def checkTemperatureDtemp(expr, dtemp=""):
+    if not isinstance(expr, Expression):
+        return
+    if dtemp == "":
+        dtemp = getDtempParamName()
+        if dtemp == "":
+            return
+    if expr.type in ["+", "-"]:
+        terms = getAdditiveTerms(expr)
+        temp_sum = 0
+        dtemp_sum = 0
+        for [term, sign] in terms:
+            if isTemperatureRef(term):
+                temp_sum += sign
+            elif term.type == "NAME" and term.e1 == dtemp:
+                dtemp_sum += sign
+        if temp_sum and not dtemp_sum:
+            warning("$temperature used without adding '%s'" % dtemp)
+        elif temp_sum not in [0, dtemp_sum]:
+            warning("$temperature reference needs to add '%s'" % dtemp)
+        for [term, sign] in terms:
+            if not isTemperatureRef(term):
+                checkTemperatureDtemp(term, dtemp)
+    elif isTemperatureRef(expr):
+        warning("$temperature used without adding '%s'" % dtemp)
+    elif expr.type == "NAME" and expr.e1 == "$vt":
+        warning("$vt used without adding '%s'" % dtemp)
+    elif expr.type in ["FUNCCALL", "ARRAY", "EVENT"]:
+        for arg in expr.args:
+            checkTemperatureDtemp(arg, dtemp)
+    elif expr.type not in ["NAME", "NUMBER", "STRING", "NOTHING", "PORT_FLOW"]:
+        for sub in [expr.e1, expr.e2, expr.e3]:
+            checkTemperatureDtemp(sub, dtemp)
 
 
 def checkParmsAndVars():
@@ -4998,7 +5305,8 @@ def checkParmsAndVars():
     mult_fn = getPrimaryParameter("mult_fn", "MULT_FN")
     if mult_i or mult_q or mult_fn:
         if not mult_i or (not mult_q and gUsesDDT) or (not mult_fn and "flicker_noise" in gNoiseTypes):
-            if len(not_lower) == 0:
+            if (mult_i and mult_i.name == "mult_i") or (mult_q and mult_q.name == "mult_q") \
+                    or (mult_fn and mult_fn == "mult_fn"):
                 error("Parameters mult_i, mult_q, mult_fn must be implemented together.")
             else:
                 error("Parameters MULT_I, MULT_Q, MULT_FN must be implemented together.")
@@ -5009,7 +5317,7 @@ def checkParmsAndVars():
         if mult_fn:
             checkMultDeclaration(mult_fn)
     elif gVerbose and gCompactModel:
-        if len(not_lower) == 0:
+        if len(not_lower) < len(not_upper):
             notice("This compact model does not implement mult_i, mult_q, mult_fn")
         else:
             notice("This compact model does not implement MULT_I, MULT_Q, MULT_FN")
@@ -5190,6 +5498,29 @@ def checkParmsAndVars():
                             mname = "mult_q"
                         warning("Operating-point variable '%s' with units '%s' not scaled by %s"
                                 % (var.name, var.units, mname))
+                if mult_i:
+                    cnt_i = countMultFactors( mult_i.name, var.factors, False, False)
+                    if cnt_i > 1:
+                        warning("Operating-point variable '%s' is scaled %d times by '%s'" % (var.name, cnt_i, mult_i.name))
+                else:
+                    cnt_i = 0
+                if mult_q:
+                    cnt_q = countMultFactors( mult_q.name, var.factors, False, False)
+                    if cnt_q > 1:
+                        warning("Operating-point variable '%s' is scaled %d times by '%s'" % (var.name, cnt_q, mult_q.name))
+                else:
+                    cnt_q = 0
+                if mult_fn:
+                    cnt_fn = countMultFactors( mult_fn.name, var.factors, False, False)
+                    if cnt_fn > 1:
+                        warning("Operating-point variable '%s' is scaled %d times by '%s'" % (var.name, cnt_fn, mult_fn.name))
+                else:
+                    cnt_fn = 0
+                if cnt_i and cnt_q:
+                    warning("Operating-point variable '%s' is scaled by both '%s' and '%s'"
+                            % (var.name, mult_i.name, mult_q.name))
+                elif cnt_fn and (cnt_i or cnt_q):
+                    warning("Operating-point variable '%s' is scaled by multiple mult-factors" % var.name)
 
     for func in gUserFunctions.values():
         if func.used:
@@ -5243,7 +5574,10 @@ def checkDependencies( deplist, unset_message, bias_dep_in, is_condition, no_ddt
         # don't use bias_dep from getCurrentConditions
         bias_dep = bias_dep_in
     for dep in deplist:
-        if dep.find("(") > 0:
+        if dep.find("$simparam") == 0:
+            is_set = True
+            found = True
+        elif dep.find("(") > 0:
             biases.append(dep)
             bias_dep = max(bias_dep, 2)
             is_set = True
@@ -5260,8 +5594,11 @@ def checkDependencies( deplist, unset_message, bias_dep_in, is_condition, no_ddt
         else:
             is_set = False
             found  = False
-        vn = findVariableInScope(dep)
-        if vn in gVariables:
+        if found:
+            vn = False
+        else:
+            vn = findVariableInScope(dep)
+        if vn and vn in gVariables:
             found = True
             gVariables[vn].used = True
             if do_warn:
@@ -5627,6 +5964,8 @@ def markVariableAsSet( varname, rhs, deps, bias_dep_in, cond_in, bias_in, ddt_in
         elif var.type == "real" and rhs:
             if rhs.type in ["<", ">", "<=", ">=", "==", "!=", "&&", "||"]:
                 warning("Real variable '%s' assigned a boolean (result of %s)" % (varname, rhs.type))
+        if var.direction == "input":
+            error("Assignment to function input variable '%s'" % varname)
         first_assign = False
         if var.assign < 0:
             first_assign = True
@@ -5702,6 +6041,11 @@ def markVariableAsSet( varname, rhs, deps, bias_dep_in, cond_in, bias_in, ddt_in
                         var.cond_deps.append(cd)
                 if var.type == "integer" and rhs.type == "NUMBER":
                     var.integer_vals.append([rhs.number, conds])
+            if rhs.type == "FUNCCALL" and rhs.e1 == "$simparam" and first_assign:
+                if len(rhs.args) > 0 and rhs.args[0].e1 == "\"gmin\"":
+                    var.gmin = True
+            else:
+                var.gmin = False
         else:
             var.zeros = []
             var.factors = []
@@ -6915,12 +7259,23 @@ def parseOther( line ):
                     gConditions.pop()
                     # ensure RHS values have all been set
                     deps = rhs.getDependencies(True, False, True)
+                    if not isTemperatureRef(rhs):
+                        checkTemperatureDtemp(rhs)
                     [bias_dep, biases, ddt] = checkDependencies(deps, "Variable %s depends on"
                                                                 % varname, this_c_bd, False, False, True)
                     if ddt:
                         ddt = rhs.ddtCheck()
                         if ddt > 1:
                             error("Assignment to '%s' is nonlinear in ddt()" % varname)
+                    if rhs.type == "FUNCCALL" and rhs.e1 in gUserFunctions:
+                        funcdef = gUserFunctions[rhs.e1]
+                        if funcdef.outputs:
+                            for idx in range(0,len(rhs.args)):
+                                arg = rhs.args[idx]
+                                if arg.type == "NAME" and arg.e1 == varname:
+                                    if funcdef.args[idx] in funcdef.outputs:
+                                        warning("Variable '%s' set twice: return value and output argument of function '%s'"
+                                                  % (varname, rhs.e1) )
                     markVariableAsSet(varname, rhs, deps, bias_dep, this_cond, biases, ddt, False, False, "", 0)
                     if not bias_dep and rhs.type == "+" and (rhs.e1.type == "+" or rhs.e2.type == "+"):
                         # possible binning equation P_i = P + LP*Inv_L + WP*Inv_W + PP*Inv_P
@@ -7107,20 +7462,28 @@ def parseOther( line ):
                                           % nname2)
                                 if dname2 not in ["", dname]:
                                     error("Nodes '%s' and '%s' belong to different disciplines" % (nname1, nname2))
+                    ctype = ""
+                    pacc = ""
                     if dname in gDisciplines:
                         disc = gDisciplines[dname]
                         fname = disc.flow
                         pname = disc.potential
                         if fname in gNatures and acc == gNatures[fname].access:
-                            registerContrib("flow", nname1, nname2, this_cond, this_c_bd)
+                            ctype = "flow"
+                            if pname in gNatures:
+                                pacc = gNatures[pname].access
                         elif pname in gNatures and acc == gNatures[pname].access:
-                            registerContrib("potential", nname1, nname2, this_cond, this_c_bd)
+                            ctype = "potential"
                         else:
                             error("Incorrect access function '%s' for %s '%s'" % (acc, dname, nname1))
+                        registerContrib(ctype, nname1, nname2, this_cond, this_c_bd)
                     if val == ord('<') and parser.peekChar() == '+':
                         parser.getChar()
                         rhs = parser.getExpression()
                         deps = rhs.getDependencies(False, False, True)
+                        checkTemperatureDtemp(rhs)
+                        if gCompactModel and pacc:
+                            checkGmin(acc, pacc, nname1, nname2, deps, rhs)
                         acc_ref = acc + "(" + nname1
                         if nname2 != "":
                             acc_ref = acc_ref + "," + nname2
@@ -7133,10 +7496,11 @@ def parseOther( line ):
                             ddt = rhs.ddtCheck()
                             if ddt > 1:
                                 error("Contribution to '%s' is nonlinear in ddt()" % acc_ref)
-                        if gCheckMultFactors:
-                            rhs_factors = getFactorArray(rhs)
-                            contrib = Contribution(acc, nname1, nname2, dname, deps, rhs_factors, gFileName[-1], gLineNo[-1])
-                            gContribs[len(gContribs)] = contrib
+                        rhs_factors = getFactorArray(rhs)
+                        conds = getCurrentConditions(this_cond, 0)[0]
+                        contrib = Contribution(acc, ctype, nname1, nname2, dname, rhs, deps, rhs_factors, conds, \
+                                               gFileName[-1], gLineNo[-1])
+                        gContribs[len(gContribs)] = contrib
                         # check dependencies again, but ignore bias_dep in _noise calls
                         deps = rhs.getDependencies(False, True, True)
                         [bias_dep, biases, ddt] = checkDependencies(deps, "Branch contribution depends on",
@@ -7587,11 +7951,16 @@ def handleCompilerDirectives( line ):
                     found = False
                     if os.path.exists(f_fpn) and os.path.isfile(f_fpn):
                         found = True
-                        lines = parseFile( f_fpn )
-                        if gPreProcess:
-                            line = "//" + line + "\n"
-                            for li in lines:
-                                line = line + li + "\n"
+                        if f_fpn in gIncludes:
+                            error("Recursive include of %s" % f_fpn)
+                        else:
+                            gIncludes.append(f_fpn)
+                            lines = parseFile( f_fpn )
+                            gIncludes.pop()
+                            if gPreProcess:
+                                line = "//" + line + "\n"
+                                for li in lines:
+                                    line = line + li + "\n"
                     else:
                         for fpath in gIncDir:
                             f_fpn = os.path.join(fpath, fname)
@@ -7767,6 +8136,7 @@ def parseLines( lines ):
                 checkPorts()
                 checkParmsAndVars()
                 checkInternalNodes()
+                checkContribs()
                 if gCheckMultFactors:
                     checkMultFactors()
 
@@ -7827,7 +8197,8 @@ def parseLines( lines ):
                     (part.startswith("real") and (len(part) == 4 or part[4].isspace())) or \
                     (part.startswith("integer") and (len(part) == 7 or part[7].isspace())) or \
                     (part.startswith("genvar") and (len(part) == 6 or part[6].isspace())) or \
-                    (part.startswith("string") and (len(part) == 6 or part[6].isspace())):
+                    (part.startswith("string") and (len(part) == 6 or part[6].isspace())) or \
+                    (part.startswith("reg") and (len(part) == 3 or part[3].isspace())):
                 is_port_dir = False
                 is_param_decl = False
                 if part.startswith("inout") or part.startswith("input") or part.startswith("output"):
@@ -8575,7 +8946,7 @@ def parseFile( filename ):
                             val = parser.lex()
                             if val == ord('['):
                                 rest = parser.peekRestOfLine()
-                                if rest.find("]"):
+                                if rest.find("]") > 0:
                                     while val != ord(']'):
                                         val = parser.lex()
                                     val = parser.lex()
@@ -8583,7 +8954,7 @@ def parseFile( filename ):
                                 may_be_assign_or_contrib = 1
                             elif val == ord('('):
                                 rest = parser.peekRestOfLine()
-                                if rest.find("<+"):
+                                if rest.find("<+") > 0:
                                     may_be_assign_or_contrib = 2
                     elif in_case_block:
                         if val == ord('('):
@@ -8786,6 +9157,7 @@ if gFixIndent and not gStyle:
 if gVerbose:
     print("VAMPyRE version %s" % gVersionNumber)
 initializeModule()
+gIncludes.append(cmdargs.main_file)
 if gPreProcess:
     gFixIndent = False
     gStyle = False
